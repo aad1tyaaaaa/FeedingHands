@@ -124,6 +124,27 @@ func (h *Handler) servePhoto(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusNotFound, "Photo not found")
 		return
 	}
+	u, _ := auth.FromContext(r.Context())
+	if ims := r.Header.Get("If-Modified-Since"); ims != "" {
+		if t, err := http.ParseTime(ims); err == nil {
+			var created time.Time
+			var donor *int64
+			err := h.DB.QueryRow(r.Context(), `
+				SELECT p.created_at, d.donor_id
+				FROM donation_photos p JOIN donations d ON d.id = p.donation_id
+				WHERE p.id = $1 AND p.donation_id = $2`, photoID, id).Scan(&created, &donor)
+			if errors.Is(err, pgx.ErrNoRows) || (err == nil && !canSee(u, donor)) {
+				httpx.Error(w, http.StatusNotFound, "Photo not found")
+				return
+			}
+			if err == nil && !created.Truncate(time.Second).After(t) {
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				w.Header().Set("Cache-Control", "private, max-age=86400")
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
+	}
 	var (
 		data        []byte
 		contentType string
@@ -134,7 +155,7 @@ func (h *Handler) servePhoto(w http.ResponseWriter, r *http.Request) {
 		SELECT p.data, p.content_type, p.created_at, d.donor_id
 		FROM donation_photos p JOIN donations d ON d.id = p.donation_id
 		WHERE p.id = $1 AND p.donation_id = $2`, photoID, id).Scan(&data, &contentType, &created, &donor)
-	if u, _ := auth.FromContext(r.Context()); errors.Is(err, pgx.ErrNoRows) || (err == nil && !canSee(u, donor)) {
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !canSee(u, donor)) {
 		httpx.Error(w, http.StatusNotFound, "Photo not found")
 		return
 	}

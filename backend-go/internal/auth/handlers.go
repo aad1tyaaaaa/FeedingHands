@@ -329,11 +329,18 @@ func (h *Handler) forgotPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := map[string]any{"message": "If an account uses that email, we sent it a code to reset the password."}
 	if tag.RowsAffected() == 1 {
-		// A send failure is only logged: reporting it would reveal that the account exists.
-		if err := h.send(in.Email, "Reset your FeedingHands password",
-			"Your FeedingHands password reset code is "+otp+".\n\nIt expires in 10 minutes. "+
-				"If you didn't ask to reset your password, ignore this email.\n"); err != nil {
-			log.Printf("send reset code: %v", err)
+		// Send asynchronously so SMTP latency doesn't stall the request or leak account existence via timing.
+		body := "Your FeedingHands password reset code is " + otp + ".\n\nIt expires in 10 minutes. " +
+			"If you didn't ask to reset your password, ignore this email.\n"
+		if h.Mail == nil {
+			_ = h.send(in.Email, "Reset your FeedingHands password", body)
+		} else {
+			email := in.Email
+			go func() {
+				if err := h.Mail.Send(email, "Reset your FeedingHands password", body); err != nil {
+					log.Printf("send reset code: %v", err)
+				}
+			}()
 		}
 		if h.ExposeOTP {
 			resp["otp"] = otp
@@ -380,6 +387,7 @@ func (h *Handler) resetPassword(w http.ResponseWriter, r *http.Request) {
 	if otpFailed(w, r, res, err) {
 		return
 	}
+	h.Tokens.Invalidate(u.ID)
 	h.respondWithToken(w, r, "Password reset", u)
 }
 
@@ -505,6 +513,7 @@ func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request) {
 		httpx.Internal(w, r, err)
 		return
 	}
+	h.Tokens.Invalidate(caller.ID)
 	h.respondWithToken(w, r, "Password changed", u)
 }
 
@@ -525,6 +534,7 @@ func (h *Handler) deleteMe(w http.ResponseWriter, r *http.Request) {
 		httpx.Internal(w, r, err)
 		return
 	}
+	h.Tokens.Invalidate(caller.ID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -575,6 +585,7 @@ func (h *Handler) chooseRole(w http.ResponseWriter, r *http.Request) {
 		httpx.Internal(w, r, err)
 		return
 	}
+	h.Tokens.Invalidate(caller.ID)
 	// The role lives in the token, so hand out a fresh one.
 	h.respondWithToken(w, r, "Role saved", u)
 }

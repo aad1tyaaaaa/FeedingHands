@@ -55,7 +55,6 @@ const selectDonation = `
 	       d.status, d.status_label, d.points, d.donor_id, u.full_name,
 	       d.organization_id, o.name, o.address, o.phone, o.latitude, o.longitude, d.volunteer_id, v.name,
 	       d.freshness, d.freshness_confidence,
-	       COALESCE((SELECT array_agg(p.id ORDER BY p.id) FROM donation_photos p WHERE p.donation_id = d.id), '{}'),
 	       d.created_at, d.updated_at
 	FROM donations d
 	LEFT JOIN users u ON u.id = d.donor_id
@@ -63,11 +62,11 @@ const selectDonation = `
 	LEFT JOIN volunteers v ON v.id = d.volunteer_id`
 
 func scan(row pgx.Row) (Donation, error) {
-	var d Donation
+	d := Donation{Photos: []int64{}}
 	err := row.Scan(&d.ID, &d.TrackingID, &d.Type, &d.FoodDetails, &d.Location, &d.Latitude, &d.Longitude,
 		&d.Contact, &d.Notes, &d.Status, &d.StatusLabel, &d.Points, &d.DonorID, &d.DonorName,
 		&d.OrganizationID, &d.NGOName, &d.NGOAddress, &d.NGOPhone, &d.NGOLatitude, &d.NGOLongitude, &d.VolunteerID, &d.VolunteerName,
-		&d.Freshness, &d.FreshnessConf, &d.Photos, &d.CreatedAt, &d.UpdatedAt)
+		&d.Freshness, &d.FreshnessConf, &d.CreatedAt, &d.UpdatedAt)
 	return d, err
 }
 
@@ -75,6 +74,34 @@ func scan(row pgx.Row) (Donation, error) {
 type querier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// attachPhotos loads photo IDs for all donations in a single query, avoiding per-row subqueries.
+func attachPhotos(ctx context.Context, q querier, donations []Donation) error {
+	if len(donations) == 0 {
+		return nil
+	}
+	ids := make([]int64, len(donations))
+	byID := make(map[int64]int, len(donations))
+	for i := range donations {
+		ids[i] = donations[i].ID
+		byID[donations[i].ID] = i
+	}
+	rows, err := q.Query(ctx, `SELECT donation_id, id FROM donation_photos WHERE donation_id = ANY($1) ORDER BY id`, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var donationID, photoID int64
+		if err := rows.Scan(&donationID, &photoID); err != nil {
+			return err
+		}
+		if idx, ok := byID[donationID]; ok {
+			donations[idx].Photos = append(donations[idx].Photos, photoID)
+		}
+	}
+	return rows.Err()
 }
 
 // list returns up to limit donations matching every where clause (written with $n placeholders for args),
@@ -88,7 +115,14 @@ func list(ctx context.Context, q querier, where []string, args []any, limit int)
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Donation, error) { return scan(row) })
+	donations, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Donation, error) { return scan(row) })
+	if err != nil {
+		return nil, err
+	}
+	if err := attachPhotos(ctx, q, donations); err != nil {
+		return nil, err
+	}
+	return donations, nil
 }
 
 // withEvents loads one donation (matched by column = value) together with its timeline.
@@ -97,6 +131,11 @@ func withEvents(ctx context.Context, q querier, column string, value any) (Donat
 	if err != nil {
 		return d, err
 	}
+	one := []Donation{d}
+	if err := attachPhotos(ctx, q, one); err != nil {
+		return d, err
+	}
+	d.Photos = one[0].Photos
 	rows, err := q.Query(ctx, `
 		SELECT e.status, e.label, e.note, u.full_name, e.created_at
 		FROM donation_events e LEFT JOIN users u ON u.id = e.actor_id

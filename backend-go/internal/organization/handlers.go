@@ -2,6 +2,8 @@ package organization
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,8 +12,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"feedinghands/backend-go/internal/auth"
+	"feedinghands/backend-go/internal/cache"
 	"feedinghands/backend-go/internal/httpx"
 
 	"github.com/jackc/pgx/v5"
@@ -29,9 +34,27 @@ var (
 	documentTypes = []string{"application/pdf", "image/png", "image/jpeg"}
 )
 
+const orgListCacheTTL = 30 * time.Second
+
 type Handler struct {
-	DB     *pgxpool.Pool
-	Tokens *auth.Tokens
+	DB        *pgxpool.Pool
+	Tokens    *auth.Tokens
+	listCache *cache.Store[string, []byte]
+	cacheOnce sync.Once
+}
+
+func (h *Handler) orgCache() *cache.Store[string, []byte] {
+	h.cacheOnce.Do(func() {
+		h.listCache = cache.New[string, []byte](orgListCacheTTL, 1)
+	})
+	return h.listCache
+}
+
+// InvalidateList clears the cached public organization directory.
+func (h *Handler) InvalidateList() {
+	if h != nil {
+		h.orgCache().Delete("list")
+	}
 }
 
 func (h *Handler) Register(mux *http.ServeMux) {
@@ -105,12 +128,23 @@ func validWebsite(s string) bool {
 }
 
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
-	orgs, err := h.store().list(r.Context())
+	payload, err := h.orgCache().GetOrLoad("list", func() ([]byte, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		orgs, err := h.store().list(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]any{"organizations": orgs})
+	})
 	if err != nil {
 		httpx.Internal(w, r, err)
 		return
 	}
-	httpx.JSON(w, http.StatusOK, map[string]any{"organizations": orgs})
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "public, max-age=30")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(payload)
 }
 
 func (h *Handler) getMine(w http.ResponseWriter, r *http.Request) {
@@ -142,6 +176,7 @@ func (h *Handler) saveMine(w http.ResponseWriter, r *http.Request) {
 		httpx.Internal(w, r, err)
 		return
 	}
+	h.InvalidateList()
 	httpx.JSON(w, http.StatusOK, map[string]any{"message": "Profile saved", "organization": o})
 }
 
@@ -205,6 +240,7 @@ func (h *Handler) uploadDocument(w http.ResponseWriter, r *http.Request) {
 		httpx.Internal(w, r, err)
 		return
 	}
+	h.InvalidateList()
 	httpx.JSON(w, http.StatusOK, map[string]any{"message": "Document uploaded", "organization": o})
 }
 
@@ -223,6 +259,7 @@ func (h *Handler) writeLogo(w http.ResponseWriter, r *http.Request, data []byte,
 		httpx.Internal(w, r, err)
 		return
 	}
+	h.InvalidateList()
 	httpx.JSON(w, http.StatusOK, map[string]any{"message": "Logo updated", "organization": o})
 }
 
@@ -231,6 +268,20 @@ func (h *Handler) serveLogo(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.NotFound(w, r)
 		return
+	}
+	if ims := r.Header.Get("If-Modified-Since"); ims != "" {
+		if t, err := http.ParseTime(ims); err == nil {
+			updated, err := h.store().logoUpdatedAt(r.Context(), id)
+			if errors.Is(err, pgx.ErrNoRows) {
+				http.NotFound(w, r)
+				return
+			}
+			if err == nil && !updated.Truncate(time.Second).After(t) {
+				h.setLogoCacheHeaders(w, r)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
 	}
 	data, contentType, updated, err := h.store().logo(r.Context(), id)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -243,11 +294,15 @@ func (h *Handler) serveLogo(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	h.setLogoCacheHeaders(w, r)
+	// ServeContent answers If-Modified-Since and Range requests for us.
+	http.ServeContent(w, r, "", updated, bytes.NewReader(data))
+}
+
+func (h *Handler) setLogoCacheHeaders(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Has("v") {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	} else {
 		w.Header().Set("Cache-Control", "no-cache")
 	}
-	// ServeContent answers If-Modified-Since and Range requests for us.
-	http.ServeContent(w, r, "", updated, bytes.NewReader(data))
 }

@@ -2,17 +2,23 @@
 package volunteer
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"feedinghands/backend-go/internal/auth"
+	"feedinghands/backend-go/internal/cache"
 	"feedinghands/backend-go/internal/httpx"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+const volunteerListCacheTTL = 30 * time.Second
 
 // Volunteer is the volunteer's own view of their profile.
 type Volunteer struct {
@@ -36,8 +42,10 @@ func scan(row pgx.Row) (Volunteer, error) {
 }
 
 type Handler struct {
-	DB     *pgxpool.Pool
-	Tokens *auth.Tokens
+	DB        *pgxpool.Pool
+	Tokens    *auth.Tokens
+	listCache *cache.Store[string, []byte]
+	cacheOnce sync.Once
 }
 
 func (h *Handler) Register(mux *http.ServeMux) {
@@ -48,28 +56,61 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/volunteers", vol(h.saveMine)) // the VolunteerForm; same as PUT /me
 }
 
+func (h *Handler) volCache() *cache.Store[string, []byte] {
+	h.cacheOnce.Do(func() {
+		h.listCache = cache.New[string, []byte](volunteerListCacheTTL, 1)
+	})
+	return h.listCache
+}
+
+// InvalidateList clears the cached public volunteer list.
+func (h *Handler) InvalidateList() {
+	if h != nil {
+		h.volCache().Delete("list")
+	}
+}
+
 // list is the public "know your volunteers" wall: names and impact only, never contact details.
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
-	rows, err := h.DB.Query(r.Context(), `SELECT `+cols+` FROM volunteers v ORDER BY v.created_at DESC`)
-	if err != nil {
-		httpx.Internal(w, r, err)
-		return
-	}
-	type public struct {
-		ID         int64     `json:"id"`
-		Name       string    `json:"name"`
-		Deliveries int       `json:"deliveries"`
-		CreatedAt  time.Time `json:"created_at"`
-	}
-	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (public, error) {
-		v, err := scan(row)
-		return public{v.ID, v.Name, v.Deliveries, v.CreatedAt}, err
+	payload, err := h.volCache().GetOrLoad("list", func() ([]byte, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		rows, err := h.DB.Query(ctx, `
+			SELECT v.id, v.name, COALESCE(dc.cnt, 0), v.created_at
+			FROM volunteers v
+			LEFT JOIN (
+				SELECT volunteer_id, count(*) AS cnt
+				FROM donations
+				WHERE status = 'delivered' AND volunteer_id IS NOT NULL
+				GROUP BY volunteer_id
+			) dc ON dc.volunteer_id = v.id
+			ORDER BY v.created_at DESC`)
+		if err != nil {
+			return nil, err
+		}
+		type public struct {
+			ID         int64     `json:"id"`
+			Name       string    `json:"name"`
+			Deliveries int       `json:"deliveries"`
+			CreatedAt  time.Time `json:"created_at"`
+		}
+		out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (public, error) {
+			var p public
+			return p, row.Scan(&p.ID, &p.Name, &p.Deliveries, &p.CreatedAt)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]any{"volunteers": out})
 	})
 	if err != nil {
 		httpx.Internal(w, r, err)
 		return
 	}
-	httpx.JSON(w, http.StatusOK, map[string]any{"volunteers": out})
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "public, max-age=30")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(payload)
 }
 
 func (h *Handler) getMine(w http.ResponseWriter, r *http.Request) {
@@ -126,5 +167,6 @@ func (h *Handler) saveMine(w http.ResponseWriter, r *http.Request) {
 		httpx.Internal(w, r, err)
 		return
 	}
+	h.InvalidateList()
 	httpx.JSON(w, http.StatusOK, map[string]any{"message": "Volunteer profile saved", "volunteer": v})
 }

@@ -48,8 +48,9 @@ func setup(t *testing.T) *env {
 	tokens.DB = pool
 	mux := http.NewServeMux()
 	(&auth.Handler{DB: pool, Tokens: tokens, ExposeOTP: true, Limit: httpx.NewLimiter(1e6, time.Minute, false)}).Register(mux)
-	(&organization.Handler{DB: pool, Tokens: tokens}).Register(mux)
-	(&Handler{DB: pool, Tokens: tokens}).Register(mux)
+	orgs := &organization.Handler{DB: pool, Tokens: tokens}
+	orgs.Register(mux)
+	(&Handler{DB: pool, Tokens: tokens, OnOrgVerify: orgs.InvalidateList}).Register(mux)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(func() {
 		srv.Close()

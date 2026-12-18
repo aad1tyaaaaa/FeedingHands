@@ -23,9 +23,10 @@ import (
 )
 
 type Handler struct {
-	DB     *pgxpool.Pool
-	Tokens *auth.Tokens
-	Mail   *mail.Sender // nil: emails are logged instead (development only)
+	DB          *pgxpool.Pool
+	Tokens      *auth.Tokens
+	Mail        *mail.Sender // nil: emails are logged instead (development only)
+	OnOrgVerify func()       // optional hook to invalidate cached org lists
 }
 
 func (h *Handler) Register(mux *http.ServeMux) {
@@ -179,6 +180,7 @@ func (h *Handler) updateUser(w http.ResponseWriter, r *http.Request) {
 		httpx.Internal(w, r, err)
 		return
 	}
+	h.Tokens.Invalidate(id)
 	httpx.JSON(w, http.StatusOK, map[string]any{"user": u})
 }
 
@@ -283,6 +285,9 @@ func (h *Handler) verify(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httpx.Internal(w, r, err)
 		return
+	}
+	if h.OnOrgVerify != nil {
+		h.OnOrgVerify()
 	}
 	if in.Status == "verified" {
 		h.notify(o.OwnerEmail, "Your organization is verified on FeedingHands",

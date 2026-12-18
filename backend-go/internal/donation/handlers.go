@@ -25,9 +25,10 @@ import (
 const pointsPerDonation = 10
 
 type Handler struct {
-	DB     *pgxpool.Pool
-	Tokens *auth.Tokens
-	Notify *notify.Notifier // nil = no emails
+	DB          *pgxpool.Pool
+	Tokens      *auth.Tokens
+	Notify      *notify.Notifier // nil = no emails
+	OnDelivered func()           // optional hook to invalidate cached volunteer counts
 }
 
 func (h *Handler) Register(mux *http.ServeMux) {
@@ -147,20 +148,19 @@ func (h *Handler) caller(ctx context.Context, q querier) (actor, error) {
 	u, _ := auth.FromContext(ctx)
 	a := actor{role: u.Role, userID: u.ID}
 	err := q.QueryRow(ctx, `
-		SELECT COALESCE((SELECT id FROM organizations WHERE owner_id = $1), 0),
-		       COALESCE((SELECT verification_status = 'verified' FROM organizations WHERE owner_id = $1), false),
-		       COALESCE((SELECT id FROM volunteers WHERE user_id = $1), 0)`, u.ID).Scan(&a.orgID, &a.orgVerified, &a.vol)
+		SELECT COALESCE(o.id, 0),
+		       COALESCE(o.verification_status = 'verified', false),
+		       COALESCE(v.id, 0)
+		FROM (SELECT $1::bigint AS uid) x
+		LEFT JOIN organizations o ON o.owner_id = x.uid
+		LEFT JOIN volunteers v ON v.user_id = x.uid`, u.ID).Scan(&a.orgID, &a.orgVerified, &a.vol)
 	return a, err
 }
 
 // list filters: ?status=a,b  ?assigned=me (the caller's NGO or volunteer work); paging: ?before=<id>&limit=<n>.
 // Donors and biogas partners only ever see their own donations; NGOs and volunteers see the open pool too.
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
-	a, err := h.caller(r.Context(), h.DB)
-	if err != nil {
-		httpx.Internal(w, r, err)
-		return
-	}
+	u, _ := auth.FromContext(r.Context())
 	var (
 		where []string
 		args  []any
@@ -176,15 +176,26 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 	if before > 0 {
 		where = append(where, "d.id < "+arg(before))
 	}
+	assignedMe := q.Get("assigned") == "me"
 	switch {
-	case a.role == "admin":
-	case a.role == "organization" && q.Get("assigned") == "me":
+	case u.Role == "admin":
+	case u.Role == "organization" && assignedMe:
+		a, err := h.caller(r.Context(), h.DB)
+		if err != nil {
+			httpx.Internal(w, r, err)
+			return
+		}
 		where = append(where, "d.organization_id = "+arg(a.orgID))
-	case a.role == "volunteer" && q.Get("assigned") == "me":
+	case u.Role == "volunteer" && assignedMe:
+		a, err := h.caller(r.Context(), h.DB)
+		if err != nil {
+			httpx.Internal(w, r, err)
+			return
+		}
 		where = append(where, "d.volunteer_id = "+arg(a.vol))
-	case a.role == "organization" || a.role == "volunteer":
+	case u.Role == "organization" || u.Role == "volunteer":
 	default:
-		where = append(where, "d.donor_id = "+arg(a.userID))
+		where = append(where, "d.donor_id = "+arg(u.ID))
 	}
 	if s := q.Get("status"); s != "" {
 		statuses := strings.Split(s, ",")
@@ -372,6 +383,9 @@ func (h *Handler) updateStatus(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		httpx.Internal(w, r, err)
 	default:
+		if move == "delivered" && h.OnDelivered != nil {
+			h.OnDelivered()
+		}
 		h.notifyMove(move, d)
 		httpx.JSON(w, http.StatusOK, map[string]any{"message": "Donation status updated", "donation": d})
 	}

@@ -109,3 +109,10 @@ func (s store) logo(ctx context.Context, id int64) (data []byte, contentType str
 	).Scan(&data, &contentType, &updated)
 	return data, contentType, updated, err
 }
+
+func (s store) logoUpdatedAt(ctx context.Context, id int64) (updated time.Time, err error) {
+	err = s.db.QueryRow(ctx, `
+		SELECT updated_at FROM organizations WHERE id = $1 AND logo IS NOT NULL`, id,
+	).Scan(&updated)
+	return updated, err
+}

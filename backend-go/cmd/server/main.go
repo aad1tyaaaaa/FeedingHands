@@ -101,10 +101,13 @@ func run() error {
 		DB: pool, Tokens: tokens, Mail: mailer, ExposeOTP: !production,
 		Limit: httpx.NewLimiter(20, time.Minute, trustProxy),
 	}).Register(mux)
-	(&organization.Handler{DB: pool, Tokens: tokens}).Register(mux)
-	(&admin.Handler{DB: pool, Tokens: tokens, Mail: mailer}).Register(mux)
+	orgs := &organization.Handler{DB: pool, Tokens: tokens}
+	orgs.Register(mux)
+	(&admin.Handler{DB: pool, Tokens: tokens, Mail: mailer, OnOrgVerify: orgs.InvalidateList}).Register(mux)
 	notifier := notify.New(pool, mailer)
-	donations := &donation.Handler{DB: pool, Tokens: tokens, Notify: notifier}
+	vols := &volunteer.Handler{DB: pool, Tokens: tokens}
+	vols.Register(mux)
+	donations := &donation.Handler{DB: pool, Tokens: tokens, Notify: notifier, OnDelivered: vols.InvalidateList}
 	donations.Register(mux)
 	go func() { // once a day: drop photos of finished donations to stay inside a free database's storage
 		for t := time.NewTicker(24 * time.Hour); ; {
@@ -122,13 +125,12 @@ func run() error {
 	}()
 	payments.New(pool, tokens, notifier).Register(mux)
 	(&rewards.Handler{DB: pool, Tokens: tokens}).Register(mux)
-	(&volunteer.Handler{DB: pool, Tokens: tokens}).Register(mux)
 	(&biogas.Handler{DB: pool, Tokens: tokens}).Register(mux)
 	(&stats.Handler{DB: pool}).Register(mux)
 
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           httpx.Logger(httpx.Secure(production, httpx.CORS(corsOrigins, mux))),
+		Handler:           httpx.Logger(httpx.Secure(production, httpx.CORS(corsOrigins, httpx.Gzip(mux)))),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"feedinghands/backend-go/internal/cache"
 	"feedinghands/backend-go/internal/httpx"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -15,23 +16,45 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const tokenTTL = 7 * 24 * time.Hour
+const (
+	tokenTTL      = 7 * 24 * time.Hour
+	authCacheTTL  = 30 * time.Second
+	authCacheSize = 10000
+)
 
 type claims struct {
 	Role string `json:"role"`
 	jwt.RegisteredClaims
 }
 
+type cachedUserState struct {
+	role      string
+	suspended bool
+	changedAt *time.Time
+	notFound  bool
+}
+
 // Tokens signs and verifies the JWTs handed out at signin.
 type Tokens struct {
 	secret []byte
-	// DB, when set, is read on every authenticated request so a suspension, password change, role change or
-	// deleted account takes effect at once instead of when the token expires. main always sets it.
-	DB *pgxpool.Pool
+	// DB, when set, is read on authenticated requests (with a short TTL cache) so a suspension,
+	// password change, role change or deleted account takes effect promptly. main always sets it.
+	DB        *pgxpool.Pool
+	userCache *cache.Store[int64, cachedUserState]
 }
 
 func NewTokens(secret string) *Tokens {
-	return &Tokens{secret: []byte(secret)}
+	return &Tokens{
+		secret:    []byte(secret),
+		userCache: cache.New[int64, cachedUserState](authCacheTTL, authCacheSize),
+	}
+}
+
+// Invalidate drops any cached verification state for userID so the next request reads Postgres.
+func (t *Tokens) Invalidate(userID int64) {
+	if t != nil {
+		t.userCache.Delete(userID)
+	}
 }
 
 func (t *Tokens) Sign(userID int64, role string) (string, error) {
@@ -101,19 +124,31 @@ func (t *Tokens) verify(r *http.Request) (User, error) {
 	if t.DB == nil {
 		return u, nil
 	}
-	// The role is read fresh too, so an admin's role change applies without signing in again.
-	var suspended bool
-	var changedAt *time.Time
-	err = t.DB.QueryRow(r.Context(), `SELECT role, suspended_at IS NOT NULL, password_changed_at FROM users WHERE id = $1`, id).
-		Scan(&u.Role, &suspended, &changedAt)
-	switch {
-	case errors.Is(err, pgx.ErrNoRows), err == nil && revoked(changedAt, c.IssuedAt):
-		return User{}, errBadToken
-	case err != nil:
+	// The role is read fresh (with short TTL caching + invalidation on mutation), so an admin's role change applies promptly.
+	state, err := t.userCache.GetOrLoad(id, func() (cachedUserState, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var st cachedUserState
+		err := t.DB.QueryRow(ctx, `SELECT role, suspended_at IS NOT NULL, password_changed_at FROM users WHERE id = $1`, id).
+			Scan(&st.role, &st.suspended, &st.changedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return cachedUserState{notFound: true}, nil
+		}
+		if err != nil {
+			return cachedUserState{}, err
+		}
+		return st, nil
+	})
+	if err != nil {
 		return User{}, err
-	case suspended:
+	}
+	if state.notFound || revoked(state.changedAt, c.IssuedAt) {
+		return User{}, errBadToken
+	}
+	if state.suspended {
 		return User{}, errSuspended
 	}
+	u.Role = state.role
 	return u, nil
 }
 

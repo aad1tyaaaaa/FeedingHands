@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"feedinghands/backend-go/internal/mail"
@@ -16,7 +17,10 @@ import (
 )
 
 // maxRecipients caps one fan-out (the "new donation nearby" email) so a busy city can't stall the sender.
-const maxRecipients = 50
+const (
+	maxRecipients = 50
+	sendWorkers   = 5
+)
 
 type Notifier struct {
 	DB       *pgxpool.Pool
@@ -83,18 +87,37 @@ func (n *Notifier) send(subject, body, sql string, args ...any) {
 			log.Printf("notify %q: %v", subject, err)
 			return
 		}
-		for _, to := range emails {
-			if ctx.Err() != nil {
-				log.Printf("notify %q: timed out", subject)
-				return
-			}
-			if n.Mail == nil {
+		if n.Mail == nil {
+			for _, to := range emails {
 				log.Printf("notify (SMTP not configured) %s: %s", to, subject)
-				continue
 			}
-			if err := n.Mail.Send(to, subject, body); err != nil {
-				log.Printf("notify %q to %s: %v", subject, to, err)
-			}
+			return
+		}
+		jobs := make(chan string, len(emails))
+		for _, to := range emails {
+			jobs <- to
+		}
+		close(jobs)
+
+		workers := min(sendWorkers, len(emails))
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for to := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					if err := n.Mail.Send(to, subject, body); err != nil {
+						log.Printf("notify %q to %s: %v", subject, to, err)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if ctx.Err() != nil {
+			log.Printf("notify %q: timed out", subject)
 		}
 	}()
 }
